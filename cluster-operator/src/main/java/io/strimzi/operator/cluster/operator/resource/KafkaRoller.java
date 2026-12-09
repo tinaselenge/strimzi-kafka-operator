@@ -25,7 +25,6 @@ import io.strimzi.operator.common.Reconciliation;
 import io.strimzi.operator.common.ReconciliationLogger;
 import io.strimzi.operator.common.StrimziTimeoutException;
 import io.strimzi.operator.common.auth.Identity;
-import io.strimzi.operator.common.model.Labels;
 import io.strimzi.operator.common.model.OrderedProperties;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AlterConfigOp;
@@ -300,10 +299,14 @@ public class KafkaRoller {
         final BackOff backOff;
         RestartReasons restartReasons;
 
-        boolean needsRestart;
-        boolean needsReconfig;
-        boolean forceRestart;
-        boolean podStuck;
+        /**
+         * State of the node observed at the start of the latest attempt
+         */
+        State state = State.UNKNOWN;
+        /**
+         * Action planned for the node in the latest attempt
+         */
+        Action action = Action.NONE;
         KafkaConfigurationDiff configDiff;
         KafkaQuorumCheck quorumCheck;
 
@@ -319,6 +322,8 @@ public class KafkaRoller {
             return "RestartContext{" +
                     "completableFuture=" + completableFuture +
                     ", backOff=" + backOff +
+                    ", state=" + state +
+                    ", action=" + action +
                     '}';
         }
     }
@@ -377,13 +382,16 @@ public class KafkaRoller {
      * @param restartContext    Restart context
      *
      * @throws InterruptedException     Interrupted while waiting.
-     * @throws ForceableProblem         Some error. Not thrown when one of restartContext.podStuck, restartContext.backOff.done()
-     *                                  or exception.forceNow is true AND canRoll is true. Otherwise, is thrown.
+     * @throws ForceableProblem         Some error. Not thrown when the pod is not running or restartContext.backOff.done()
+     *                                  is true AND canRoll is true. Otherwise, is thrown.
      * @throws UnforceableProblem       Some error, always thrown.
      */
     @SuppressWarnings({"checkstyle:CyclomaticComplexity"})
     private void restartIfNecessary(NodeRef nodeRef, RestartContext restartContext)
             throws Exception {
+        restartContext.state = State.UNKNOWN;
+        restartContext.action = Action.NONE;
+
         final Pod pod;
         try {
             pod = podOperations.get(namespace, nodeRef.podName());
@@ -395,8 +403,9 @@ public class KafkaRoller {
             throw new UnforceableProblem("Error getting pod " + nodeRef.podName(), e);
         }
 
-        restartContext.podStuck = isPodStuck(pod);
-        if (!restartContext.podStuck) {
+        if (isPodStuck(pod)) {
+            restartContext.state = State.NOT_RUNNING;
+        } else {
             // We want to give pods chance to get ready before we try to connect to the or consider them for rolling.
             // This is important especially for pods which were just started. But only in case when they are not stuck.
             // If the pod is stuck, it suggests that it is running already for some time, and it will not become ready.
@@ -404,6 +413,7 @@ public class KafkaRoller {
             LOGGER.debugCr(reconciliation, "Waiting for pod {} to become ready before checking its state", nodeRef.podName());
             try {
                 await(isReady(pod), operationTimeoutMs, RuntimeException::new);
+                restartContext.state = State.READY;
             } catch (Exception e) {
                 //Initialise the client for KafkaAgent if pod is not ready
                 if (kafkaAgentClient == null) {
@@ -412,8 +422,11 @@ public class KafkaRoller {
 
                 BrokerState brokerState = kafkaAgentClient.getBrokerState(pod.getMetadata().getName());
                 if (brokerState.isBrokerInRecovery()) {
+                    restartContext.state = State.RECOVERING;
                     throw new UnforceableProblem("Pod " + nodeRef.podName() + " is not ready because the Kafka node is performing log recovery. There are " + brokerState.remainingLogsToRecover() + " logs and " + brokerState.remainingSegmentsToRecover() + " segments left to recover.", e.getCause());
                 }
+
+                restartContext.state = State.NOT_READY;
 
                 if (e.getCause() instanceof TimeoutException) {
                     LOGGER.warnCr(reconciliation, "Pod {} is not ready. We will check if KafkaRoller can do anything about it.", nodeRef.podName());
@@ -424,46 +437,45 @@ public class KafkaRoller {
         }
 
         restartContext.restartReasons = podNeedsRestart.apply(pod);
-
-        // We try to detect the current roles. If we fail to do so, we optimistically assume the roles did not
-        // change and the desired roles still apply.
-        boolean isBroker = Labels.booleanLabel(pod, Labels.STRIMZI_BROKER_ROLE_LABEL, nodeRef.broker());
-        boolean isController = Labels.booleanLabel(pod, Labels.STRIMZI_CONTROLLER_ROLE_LABEL, nodeRef.controller());
+        KafkaNodeRoles roles = KafkaNodeRoles.fromPod(pod, nodeRef);
 
         try {
-            checkIfRestartOrReconfigureRequired(nodeRef, isController, isBroker, restartContext);
-            if (restartContext.forceRestart) {
-                LOGGER.debugCr(reconciliation, "Pod {} can be rolled now", nodeRef);
-                restartAndAwaitReadiness(pod, operationTimeoutMs, restartContext);
-            } else if (restartContext.needsRestart || restartContext.needsReconfig) {
-                if (isController && deferController(nodeRef, restartContext)) {
-                    LOGGER.debugCr(reconciliation, "Pod {} is the active controller and there are other pods to verify first.", nodeRef);
-                    throw new ForceableProblem("Pod " + nodeRef.podName() + " is the active controller and there are other pods to verify first");
-                } else if (!canRoll(nodeRef.nodeId(), isController, isBroker, false, restartContext)) {
-                    LOGGER.debugCr(reconciliation, "Pod {} cannot be updated right now", nodeRef);
-                    throw new UnforceableProblem("Pod " + nodeRef.podName() + " cannot be updated right now.");
-                } else {
-                    // Check for rollability before trying a dynamic update so that if the dynamic update fails we can go to a full restart
-                    if (!maybeDynamicUpdateBrokerConfig(nodeRef, restartContext, isController && !isBroker)) {
+            checkIfRestartOrReconfigureRequired(nodeRef, roles, restartContext);
+
+            switch (restartContext.action) {
+                case FORCE_RESTART -> {
+                    LOGGER.debugCr(reconciliation, "Pod {} can be rolled now", nodeRef);
+                    restartAndAwaitReadiness(pod, operationTimeoutMs, restartContext);
+                }
+                case RESTART, RECONFIGURE -> {
+                    if (roles.controller() && deferController(nodeRef, restartContext)) {
+                        LOGGER.debugCr(reconciliation, "Pod {} is the active controller and there are other pods to verify first.", nodeRef);
+                        throw new ForceableProblem("Pod " + nodeRef.podName() + " is the active controller and there are other pods to verify first");
+                    } else if (!canRoll(nodeRef.nodeId(), roles, false, restartContext)) {
+                        LOGGER.debugCr(reconciliation, "Pod {} cannot be updated right now", nodeRef);
+                        throw new UnforceableProblem("Pod " + nodeRef.podName() + " cannot be updated right now.");
+                    } else if (maybeDynamicUpdateBrokerConfig(nodeRef, restartContext, roles.isControllerOnly())) {
+                        // Check for rollability before trying a dynamic update so that if the dynamic update fails we can go to a full restart
+                        awaitReadiness(pod, operationTimeoutMs);
+                    } else {
                         LOGGER.infoCr(reconciliation, "Rolling Pod {} due to {}", nodeRef, restartContext.restartReasons.getAllReasonNotes());
                         restartAndAwaitReadiness(pod, operationTimeoutMs, restartContext);
-                    } else {
-                        awaitReadiness(pod, operationTimeoutMs);
                     }
                 }
-            } else {
-                // By testing even pods which don't need needsRestart for readiness we prevent successive reconciliations
-                // from taking out a pod each time (due, e.g. to a configuration error).
-                // We rely on Kube to try restarting such pods.
-                LOGGER.debugCr(reconciliation, "Pod {} does not need to be restarted", nodeRef);
-                LOGGER.debugCr(reconciliation, "Waiting for non-restarted pod {} to become ready", nodeRef);
-                await(isReady(namespace, nodeRef.podName()), operationTimeoutMs, e -> new FatalProblem("Error while waiting for non-restarted pod " + nodeRef.podName() + " to become ready", e));
-                LOGGER.debugCr(reconciliation, "Pod {} is now ready", nodeRef);
+                case NONE -> {
+                    // By testing even pods which don't need to be restarted for readiness we prevent successive reconciliations
+                    // from taking out a pod each time (due, e.g. to a configuration error).
+                    // We rely on Kube to try restarting such pods.
+                    LOGGER.debugCr(reconciliation, "Pod {} does not need to be restarted", nodeRef);
+                    LOGGER.debugCr(reconciliation, "Waiting for non-restarted pod {} to become ready", nodeRef);
+                    await(isReady(namespace, nodeRef.podName()), operationTimeoutMs, e -> new FatalProblem("Error while waiting for non-restarted pod " + nodeRef.podName() + " to become ready", e));
+                    LOGGER.debugCr(reconciliation, "Pod {} is now ready", nodeRef);
+                }
             }
         } catch (ForceableProblem e) {
-            if (restartContext.podStuck || restartContext.backOff.done()) {
+            if (restartContext.state == State.NOT_RUNNING || restartContext.backOff.done()) {
 
-                if (canRoll(nodeRef.nodeId(), isController, isBroker, true, restartContext)) {
+                if (canRoll(nodeRef.nodeId(), roles, true, restartContext)) {
                     String errorMsg = e.getMessage();
 
                     if (e.getCause() != null) {
@@ -528,8 +540,8 @@ public class KafkaRoller {
      */
     private boolean maybeDynamicUpdateBrokerConfig(NodeRef nodeRef, RestartContext restartContext, boolean isControllerOnly) throws InterruptedException {
         boolean updatedDynamically;
-        // needsReconfig is true, if node doesn't need to be restarted but updated configs can be dynamically updated.
-        if (restartContext.needsReconfig) {
+        // The action is RECONFIGURE, if node doesn't need to be restarted but updated configs can be dynamically updated.
+        if (restartContext.action == Action.RECONFIGURE) {
             try {
                 if (isControllerOnly) {
                     dynamicUpdateKafkaConfig(reconciliation, nodeRef, controllerAdminClient, restartContext.configDiff);
@@ -549,15 +561,12 @@ public class KafkaRoller {
 
     /**
      * Sets the specified {@code RestartContext} to indicate a forced restart is required.
-     * Resets all flags and differences in the context, ensuring only a forced restart
-     * is flagged as necessary.
+     * Clears the configuration difference in the context, as it is not used for a forced restart.
      *
      * @param restartContext The {@code RestartContext} to be updated.
      */
     private void markRestartContextWithForceRestart(RestartContext restartContext) {
-        restartContext.needsRestart = false;
-        restartContext.needsReconfig = false;
-        restartContext.forceRestart = true;
+        restartContext.action = Action.FORCE_RESTART;
         restartContext.configDiff = null;
     }
 
@@ -565,27 +574,28 @@ public class KafkaRoller {
      * Determine whether the pod should be restarted, or the broker reconfigured.
      */
     @SuppressWarnings("checkstyle:CyclomaticComplexity")
-    private void checkIfRestartOrReconfigureRequired(NodeRef nodeRef, boolean isController, boolean isBroker, RestartContext restartContext) throws ForceableProblem, InterruptedException, FatalProblem {
+    private void checkIfRestartOrReconfigureRequired(NodeRef nodeRef, KafkaNodeRoles roles, RestartContext restartContext) throws ForceableProblem, InterruptedException, FatalProblem {
         RestartReasons reasonToRestartPod = restartContext.restartReasons;
-        if (restartContext.podStuck && !reasonToRestartPod.contains(RestartReason.POD_HAS_OLD_REVISION) && !reasonToRestartPod.contains(RestartReason.POD_HAS_OLD_RESOURCE_REVISION)) {
+        boolean notRunning = restartContext.state == State.NOT_RUNNING;
+
+        if (notRunning && !reasonToRestartPod.contains(RestartReason.POD_HAS_OLD_REVISION) && !reasonToRestartPod.contains(RestartReason.POD_HAS_OLD_RESOURCE_REVISION)) {
             // If the pod is unschedulable then deleting it, or trying to open an Admin client to it will make no difference
             // Treat this as fatal because if it's not possible to schedule one pod then it's likely that proceeding
             // and deleting a different pod in the meantime will likely result in another unschedulable pod.
             throw new FatalProblem("Pod is unschedulable or is not starting");
         }
 
-        if (restartContext.podStuck) {
+        if (notRunning) {
             LOGGER.infoCr(reconciliation, "Pod {} needs to be restarted, because it seems to be stuck and restart might help", nodeRef);
             restartContext.restartReasons.add(RestartReason.POD_STUCK);
             markRestartContextWithForceRestart(restartContext);
             return;
         }
 
-        boolean needsRestart = reasonToRestartPod.shouldRestart();
+        Action action = reasonToRestartPod.shouldRestart() ? Action.RESTART : Action.NONE;
         KafkaConfigurationDiff configDiff = null;
-        boolean needsReconfig = false;
 
-        if (isController) {
+        if (roles.controller()) {
             if (maybeInitControllerAdminClient()) {
                 restartContext.quorumCheck = quorumCheck(controllerAdminClient, nodeRef);
             } else {
@@ -596,7 +606,7 @@ public class KafkaRoller {
             }
         }
 
-        if (isBroker) {
+        if (roles.broker()) {
             if (!maybeInitBrokerAdminClient()) {
                 LOGGER.infoCr(reconciliation, "Pod {} needs to be restarted, because it does not seem to responding to connection attempts", nodeRef);
                 reasonToRestartPod.add(RestartReason.POD_UNRESPONSIVE);
@@ -609,10 +619,10 @@ public class KafkaRoller {
         // connect to the broker and that it's capable of responding.
         Config config;
         try {
-            config = getConfig(nodeRef, isController && !isBroker);
+            config = getConfig(nodeRef, roles.isControllerOnly());
         } catch (ForceableProblem e) {
             if (restartContext.backOff.done()) {
-                needsRestart = true;
+                action = Action.RESTART;
                 restartContext.restartReasons.add(RestartReason.CONFIG_CHANGE_REQUIRES_RESTART);
                 config = null;
             } else {
@@ -620,25 +630,23 @@ public class KafkaRoller {
             }
         }
 
-        if (!needsRestart && allowReconfiguration) {
+        if (action != Action.RESTART && allowReconfiguration) {
             LOGGER.traceCr(reconciliation, "Pod {}: description {}", nodeRef, config);
-            configDiff = new KafkaConfigurationDiff(reconciliation, config, kafkaConfigProvider.apply(nodeRef.nodeId()), kafkaVersion, nodeRef, isController, isBroker);
+            configDiff = new KafkaConfigurationDiff(reconciliation, config, kafkaConfigProvider.apply(nodeRef.nodeId()), kafkaVersion, nodeRef, roles.controller(), roles.broker());
 
             if (configDiff.getDiffSize() > 0) {
                 if (configDiff.canBeUpdatedDynamically()) {
                     LOGGER.debugCr(reconciliation, "Pod {} needs to be reconfigured.", nodeRef);
-                    needsReconfig = true;
+                    action = Action.RECONFIGURE;
                 } else {
                     LOGGER.infoCr(reconciliation, "Pod {} needs to be restarted, dynamic update cannot be done.", nodeRef);
                     restartContext.restartReasons.add(RestartReason.CONFIG_CHANGE_REQUIRES_RESTART);
-                    needsRestart = true;
+                    action = Action.RESTART;
                 }
             }
         }
 
-        restartContext.needsRestart = needsRestart;
-        restartContext.needsReconfig = needsReconfig;
-        restartContext.forceRestart = false;
+        restartContext.action = action;
         restartContext.configDiff = configDiff;
     }
 
@@ -779,17 +787,17 @@ public class KafkaRoller {
         }
     }
 
-    private boolean canRoll(int nodeId, boolean isController, boolean isBroker, boolean ignoreSslError, RestartContext restartContext)
+    private boolean canRoll(int nodeId, KafkaNodeRoles roles, boolean ignoreSslError, RestartContext restartContext)
             throws ForceableProblem, InterruptedException, UnforceableProblem {
         long timeoutMs = 60_000;
         try {
-            if (isBroker && isController) {
+            if (roles.isCombined()) {
                 boolean canRollController = await(restartContext.quorumCheck.canRollController(nodeId), timeoutMs,
                         t -> new UnforceableProblem("An error while trying to determine the possibility of updating Kafka controller pods", t));
                 boolean canRollBroker = await(availability(brokerAdminClient).canRoll(nodeId), timeoutMs,
                         t -> new ForceableProblem("An error while trying to determine the possibility of updating Kafka broker pods", t));
                 return canRollController && canRollBroker;
-            } else if (isController) {
+            } else if (roles.controller()) {
                 return await(restartContext.quorumCheck.canRollController(nodeId), timeoutMs,
                         t -> new UnforceableProblem("An error while trying to determine the possibility of updating Kafka controller pods", t));
             } else {
@@ -943,6 +951,28 @@ public class KafkaRoller {
     @Override
     public String toString() {
         return podToContext.toString();
+    }
+
+    /**
+     * Gets the state of the node observed at the start of the latest attempt
+     * @param nodeRef   Reference of the node
+     *
+     * @return  State of the node observed at the start of the latest attempt, or null if the node was never considered
+     */
+    /* test */ State nodeState(NodeRef nodeRef) {
+        RestartContext ctx = podToContext.get(nodeRef.podName());
+        return ctx != null ? ctx.state : null;
+    }
+
+    /**
+     * Gets the action planned for the node in the latest attempt
+     * @param nodeRef   Reference of the node
+     *
+     * @return  Action planned for the node in the latest attempt, or null if the node was never considered
+     */
+    /* test */ Action nodeAction(NodeRef nodeRef) {
+        RestartContext ctx = podToContext.get(nodeRef.podName());
+        return ctx != null ? ctx.action : null;
     }
 
     private CompletionStage<Void> isReady(Pod pod) {

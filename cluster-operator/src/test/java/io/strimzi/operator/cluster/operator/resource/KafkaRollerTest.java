@@ -796,6 +796,108 @@ public class KafkaRollerTest {
         assertThat(captor.getValue().contains(RestartReason.POD_STUCK), is(false));
     }
 
+    @Test
+    public void testReadyNodeWithRestartReasonIsMarkedForRestart() {
+        NodeRef node = broker(0);
+        KafkaRoller roller = createRoller(createNodes(node), new MockPodOperator().operator(), mockAdmin(1, List.of()));
+
+        roller.rollingRestart(pod -> RestartReasons.of(RestartReason.MANUAL_ROLLING_UPDATE))
+                .toCompletableFuture().join();
+
+        assertThat(roller.nodeState(node), is(State.READY));
+        assertThat(roller.nodeAction(node), is(Action.RESTART));
+    }
+
+    @Test
+    public void testReadyNodeWithoutChangesNeedsNoAction() {
+        NodeRef node = broker(0);
+        KafkaRoller roller = createRoller(createNodes(node), new MockPodOperator().operator(), mockAdmin(1, List.of()));
+
+        roller.rollingRestart(pod -> RestartReasons.empty())
+                .toCompletableFuture().join();
+
+        assertThat(roller.nodeState(node), is(State.READY));
+        assertThat(roller.nodeAction(node), is(Action.NONE));
+    }
+
+    @Test
+    public void testReadyNodeWithDynamicConfigChangeIsMarkedForReconfiguration() {
+        NodeRef node = broker(0);
+        Admin admin = mockAdmin(1, List.of());
+        AlterConfigsResult alterResult = mock(AlterConfigsResult.class);
+        when(alterResult.values()).thenReturn(Map.of());
+        when(admin.incrementalAlterConfigs(any())).thenReturn(alterResult);
+        String desiredConfig = DESIRED_CONFIG + "\nsasl.login.refresh.buffer.seconds=100";
+        KafkaRoller roller = createRoller(createNodes(node), new MockPodOperator().operator(), ResourceUtils.adminClientProvider(admin), desiredConfig);
+
+        roller.rollingRestart(pod -> RestartReasons.empty())
+                .toCompletableFuture().join();
+
+        assertThat(roller.nodeState(node), is(State.READY));
+        assertThat(roller.nodeAction(node), is(Action.RECONFIGURE));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("stuckPodStatuses")
+    public void testStuckPodWithOldRevisionIsMarkedForForceRestart(String description, PodStatus status) {
+        NodeRef node = broker(0);
+        KafkaRoller roller = createRoller(createNodes(node), new MockPodOperator().withStatus(0, status).operator(), mockAdmin(1, List.of()));
+
+        roller.rollingRestart(pod -> RestartReasons.of(RestartReason.POD_HAS_OLD_REVISION))
+                .toCompletableFuture().join();
+
+        assertThat(roller.nodeState(node), is(State.NOT_RUNNING));
+        assertThat(roller.nodeAction(node), is(Action.FORCE_RESTART));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("stuckPodStatuses")
+    public void testStuckPodWithoutOldRevisionIsNotRunning(String description, PodStatus status) {
+        NodeRef node = broker(0);
+        KafkaRoller roller = createRoller(createNodes(node), new MockPodOperator().withStatus(0, status).operator(), mockAdmin(1, List.of()));
+
+        assertThrows(CompletionException.class, () ->
+                roller.rollingRestart(pod -> RestartReasons.of(RestartReason.MANUAL_ROLLING_UPDATE))
+                        .toCompletableFuture().join());
+
+        assertThat(roller.nodeState(node), is(State.NOT_RUNNING));
+        assertThat(roller.nodeAction(node), is(Action.NONE));
+    }
+
+    @Test
+    public void testNotReadyNodeInLogRecoveryIsRecovering() {
+        NodeRef node = broker(0);
+        BrokerState recovery = new BrokerState(2, Map.of("remainingLogsToRecover", 10, "remainingSegmentsToRecover", 100));
+        KafkaRoller roller = createRoller(createNodes(node, broker(1)), new MockPodOperator().neverReady(0).operator(), mockAdmin(2, List.of()), mockKafkaAgent(recovery));
+
+        assertThrows(CompletionException.class, () ->
+                roller.rollingRestart(pod -> RestartReasons.of(RestartReason.MANUAL_ROLLING_UPDATE))
+                        .toCompletableFuture().join());
+
+        assertThat(roller.nodeState(node), is(State.RECOVERING));
+        assertThat(roller.nodeAction(node), is(Action.NONE));
+    }
+
+    private static Stream<Arguments> brokerStatesNotInRecovery() {
+        return Stream.of(
+                Arguments.of("broker is running", new BrokerState(3, null)),
+                Arguments.of("broker state cannot be read", new BrokerState(-1, null)));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("brokerStatesNotInRecovery")
+    public void testNotReadyNodeNotInLogRecoveryIsNotReady(String description, BrokerState brokerState) {
+        NodeRef node = broker(0);
+        KafkaRoller roller = createRoller(createNodes(node, broker(1)), new MockPodOperator().neverReady(0).operator(), mockAdmin(2, List.of()), mockKafkaAgent(brokerState));
+
+        assertThrows(CompletionException.class, () ->
+                roller.rollingRestart(pod -> RestartReasons.of(RestartReason.MANUAL_ROLLING_UPDATE))
+                        .toCompletableFuture().join());
+
+        assertThat(roller.nodeState(node), is(State.NOT_READY));
+        assertThat(roller.nodeAction(node), is(Action.RESTART));
+    }
+
     private static KafkaRoller createRoller(Set<NodeRef> nodes, PodOperator podOps, Admin admin) {
         return createRoller(nodes, podOps, ResourceUtils.adminClientProvider(admin), DESIRED_CONFIG);
     }
